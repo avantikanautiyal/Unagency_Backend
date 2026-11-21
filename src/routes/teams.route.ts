@@ -6,6 +6,7 @@ import {
   inviteAction,
   InviteMemberInOrganization,
   getCustomerTeamByOrganizationId,
+  fetchMyTeam,
 } from "../controllers/teams.controller";
 import { VerifyRole } from "../middlewares/verifyUser.middleware";
 
@@ -27,6 +28,8 @@ router.post(
   RemoveMemberInOrganization
 );
 //Desc: It allow customer to fetch all members in the organization.
+//Desc: The team the signed-in user belongs to (owner or invited member).
+router.get("/my-team", VerifyRole(["customer"]), fetchMyTeam);
 router.get("/fetch-team", VerifyRole(["customer"]), fetchUserTeam);
 
 router.get("/client-team/:organizationId", getCustomerTeamByOrganizationId);

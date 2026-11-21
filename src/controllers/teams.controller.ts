@@ -369,7 +369,72 @@ const getCustomerTeamByOrganizationId = asyncHandler(async (req: RequestUser, re
   return new ApiResponse(200, clientTeam, "Team fetched successfully");
 });
 
+/**
+ * The team the signed-in user belongs to, with every member and their role.
+ * Owners see their own organisation; invited members see the organisation
+ * they joined (even if they also own a personal/empty org of their own).
+ */
+const fetchMyTeam = asyncHandler(async (req: RequestUser, res) => {
+  const userId = new mongoose.Types.ObjectId(req.user?.userId);
+  const owned = await Organizations.findOne({ owner: userId }).select("_id owner");
+  const joined = await Teams.findOne({
+    userId,
+    role: "member",
+    invitationStatus: "accepted",
+  }).sort({ updatedAt: -1 });
+
+  let orgId: mongoose.Types.ObjectId | null = null;
+  let myRole: "owner" | "member" = "owner";
+  if (owned) {
+    const ownedHasMembers = await Teams.exists({
+      Organization: owned._id,
+      role: "member",
+      invitationStatus: { $in: ["accepted", "pending"] },
+    });
+    if (ownedHasMembers || !joined) orgId = owned._id as mongoose.Types.ObjectId;
+  }
+  if (!orgId && joined) {
+    orgId = joined.Organization;
+    myRole = "member";
+  }
+  if (!orgId) {
+    return new ApiResponse(200, { organizationId: null, myRole: null, members: [] }, "No team");
+  }
+
+  const rows: any[] = await Teams.find({
+    Organization: orgId,
+    invitationStatus: { $in: ["accepted", "pending"] },
+  })
+    .populate("userId", "name email image")
+    .lean();
+
+  // Older orgs may lack an owner row — synthesise it so members see the owner.
+  if (!rows.some((r) => r.role === "owner")) {
+    const org = await Organizations.findById(orgId).select("owner");
+    const owner = org?.owner
+      ? await Users.findById(org.owner).select("name email image").lean()
+      : null;
+    if (owner) {
+      rows.unshift({
+        _id: `owner-${String(orgId)}`,
+        Organization: orgId,
+        userId: owner,
+        role: "owner",
+        invitationStatus: "accepted",
+      });
+    }
+  }
+  rows.sort((a, b) => (a.role === "owner" ? -1 : b.role === "owner" ? 1 : 0));
+
+  return new ApiResponse(
+    200,
+    { organizationId: String(orgId), myRole, members: rows },
+    "Team fetched successfully"
+  );
+});
+
 export {
+  fetchMyTeam,
   InviteMemberInOrganization,
   RemoveMemberInOrganization,
   fetchUserTeam,

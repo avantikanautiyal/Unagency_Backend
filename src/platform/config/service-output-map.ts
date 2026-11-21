@@ -1043,15 +1043,33 @@ const SOCIAL_VIDEO_FORMAT_IDS = new Set([
   "spotlight-video",
   "commercial-ad",
   "spark-ads",
-  "image-302",
   "brand-takeover-ad",
   "status",
+  "single-video-ad",
+  "video-post-portrait",
+  "in-feed-ad",
+  "topview-ad",
+  "live-video",
+  "gif-post",
+]);
+
+/**
+ * Format ids that are always static images even though their id contains a
+ * video-sounding word (e.g. "shorts" in the YouTube Shorts cover). Checked first.
+ */
+const SOCIAL_IMAGE_FORMAT_IDS = new Set([
+  "image-302", // Snapchat Single Image Ad
+  "youtube-shorts-cover",
+  "live-cover",
+  "story-highlights-cover",
+  "branded-effect-thumbnail",
 ]);
 
 /** True when a social platform format id implies a video deliverable (reels, stories, etc.). */
 export function isVideoSocialFormat(format?: string): boolean {
   if (!format?.trim()) return false;
   const f = format.trim().toLowerCase();
+  if (SOCIAL_IMAGE_FORMAT_IDS.has(f)) return false;
   if (SOCIAL_VIDEO_FORMAT_IDS.has(f)) return true;
   return VIDEO_FORMAT_CUE_RE.test(f);
 }

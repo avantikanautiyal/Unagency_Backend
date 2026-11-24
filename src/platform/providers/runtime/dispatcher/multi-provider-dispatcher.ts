@@ -18,6 +18,10 @@ import {
   approvedDesignFidelityApplies,
   dispatchWithApprovedDesignFidelity,
 } from "../../image/common/approved-design-fidelity";
+import {
+  dispatchWithSinglePageCheck,
+  singlePageCheckApplies,
+} from "../../image/common/single-page-grid-check";
 
 export interface IModelCapabilityResolver {
   supportsModelCapability(
@@ -86,6 +90,19 @@ export class MultiProviderDispatcher implements IProviderDispatcher {
       approvedDesignFidelityApplies(request.metadata)
     ) {
       return dispatchWithApprovedDesignFidelity(
+        request,
+        (next) => entry.dispatcher.dispatch(next, token),
+        () => token.cancelled,
+      );
+    }
+
+    // Page-document parts (carousel slide, storyboard frame, page): redraw
+    // once when the model drew the whole set as a grid.
+    if (
+      isImageGenerationCapability(String(request.capabilityId)) &&
+      singlePageCheckApplies(request)
+    ) {
+      return dispatchWithSinglePageCheck(
         request,
         (next) => entry.dispatcher.dispatch(next, token),
         () => token.cancelled,

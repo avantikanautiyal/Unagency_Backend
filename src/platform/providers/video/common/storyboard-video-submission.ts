@@ -430,7 +430,9 @@ export async function prepareStoryboardVideoSubmission(input: {
     const voiceover = voiceoverFromAudio(scene.audio);
     return {
       ...(voiceover ? { voiceover } : {}),
-      ...(scene.onScreenText ? { onScreenText: scene.onScreenText } : {}),
+      // A shot animated from a storyboard frame already shows the scene's text
+      // in the approved style; a burned-in caption would duplicate it.
+      ...(scene.onScreenText && panel < 0 ? { onScreenText: scene.onScreenText } : {}),
       ...(scene.spanShots && scene.spanShots > 1 ? { spanShots: scene.spanShots } : {}),
       prompt: buildShotPrompt(scene, styleNote, scenes.length, {
         changeRequest,

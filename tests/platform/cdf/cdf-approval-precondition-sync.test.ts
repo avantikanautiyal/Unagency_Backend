@@ -651,7 +651,7 @@ describe("CDF generic approval precondition / phase completion sync", () => {
     assert.equal(after.phaseId, "full-script");
   });
 
-  it("13 — diagnostic preview must not satisfy canonical approved dependency", () => {
+  it("13 — diagnostic preview eligibility hint does not block approval", () => {
     let session = startService("videos");
     session = forcePhase(session.sessionId, "full-script");
     const bound = createBoundGenerated({
@@ -670,9 +670,8 @@ describe("CDF generic approval precondition / phase completion sync", () => {
       requestArtifactKey: "videos.full-script",
       requestPresentationEligibility: "DIAGNOSTIC_PREVIEW_AVAILABLE",
     });
-    assert.equal(resolution.transitionAllowed, false);
-    assert.equal(resolution.completionStatus, "diagnostic_only");
-    assert.equal(
+    assert.notEqual(resolution.completionStatus, "diagnostic_only");
+    assert.notEqual(
       resolution.failureCode,
       "CDF_DIAGNOSTIC_PREVIEW_NOT_APPROVABLE",
     );

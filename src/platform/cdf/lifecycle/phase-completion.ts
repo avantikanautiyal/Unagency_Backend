@@ -278,10 +278,6 @@ function checkDurability(
   }
 }
 
-function isDiagnosticOnlyEligibility(status: string | undefined): boolean {
-  const s = (status ?? "").trim().toUpperCase();
-  return s === "DIAGNOSTIC_PREVIEW_AVAILABLE" || s === "DIAGNOSTIC_ONLY";
-}
 
 /**
  * Resolve whether the current phase is canonically complete enough to approve
@@ -380,43 +376,9 @@ export function resolvePhaseCompletionForApproval(input: {
     ? "approved"
     : "not_approved";
 
-  if (isDiagnosticOnlyEligibility(input.requestPresentationEligibility)) {
-    return {
-      ...base,
-      requiredArtifactKey: artifactKey,
-      selectionStatus,
-      approvalStatus,
-      durabilityStatus: "not_checked",
-      completionStatus: "diagnostic_only",
-      transitionAllowed: false,
-      failureCode: "CDF_DIAGNOSTIC_PREVIEW_NOT_APPROVABLE",
-      message:
-        "Diagnostic preview cannot satisfy canonical approval completion",
-    };
-  }
-
-  // Pinned / durable alone is insufficient — acceptance must not be blocked.
-  const eligibilityUpper = (input.requestPresentationEligibility ?? "")
-    .trim()
-    .toUpperCase();
-  if (
-    eligibilityUpper === "REJECTED" ||
-    eligibilityUpper === "UNVERIFIABLE" ||
-    eligibilityUpper === "FAILED"
-  ) {
-    return {
-      ...base,
-      requiredArtifactKey: artifactKey,
-      selectionStatus,
-      approvalStatus,
-      durabilityStatus: "not_checked",
-      completionStatus: "diagnostic_only",
-      transitionAllowed: false,
-      failureCode: "CDF_ACCEPTANCE_BLOCKED_NOT_APPROVABLE",
-      message:
-        "Structurally rejected or unverifiable deliverables cannot be approved",
-    };
-  }
+  // Client presentation-eligibility hints (diagnostic preview, rejected,
+  // unverifiable) are advisory only: if the user can see a creative and taps
+  // Approve, approval proceeds. Failed sibling routes must never block it.
 
   if (requiredRole === "selected" && !selectedPin && !approvedPin) {
     const genOnly = Boolean(generatedPin);

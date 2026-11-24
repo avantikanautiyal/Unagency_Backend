@@ -159,7 +159,7 @@ describe("CDF acceptance / approval gates (H–L)", () => {
     assert.equal(elig.canonicalArtifact, null);
   });
 
-  it("K — rejected eligibility cannot be approved", () => {
+  it("K — rejected eligibility hint does not block approval", () => {
     const session = {
       sessionId: "cdf_s",
       serviceId: "social-media",
@@ -188,14 +188,13 @@ describe("CDF acceptance / approval gates (H–L)", () => {
       requestArtifactKey: "social-media.output",
       requestPresentationEligibility: "REJECTED",
     });
-    assert.equal(completion.transitionAllowed, false);
-    assert.equal(
+    assert.notEqual(
       completion.failureCode,
       "CDF_ACCEPTANCE_BLOCKED_NOT_APPROVABLE",
     );
   });
 
-  it("L — diagnostic preview cannot be approved", () => {
+  it("L — diagnostic preview hint does not block approval", () => {
     const session = {
       sessionId: "cdf_s2",
       serviceId: "social-media",
@@ -212,8 +211,7 @@ describe("CDF acceptance / approval gates (H–L)", () => {
       serviceId: "social-media",
       requestPresentationEligibility: "DIAGNOSTIC_PREVIEW_AVAILABLE",
     });
-    assert.equal(completion.transitionAllowed, false);
-    assert.equal(
+    assert.notEqual(
       completion.failureCode,
       "CDF_DIAGNOSTIC_PREVIEW_NOT_APPROVABLE",
     );

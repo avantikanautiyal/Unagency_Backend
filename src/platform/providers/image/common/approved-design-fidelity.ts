@@ -35,7 +35,7 @@ const MAX_APPROVED_IMAGES = 3;
 const MAX_DIFFERENCES = 8;
 const TIMEOUT_MS = 30_000;
 
-type InlineImage = { mimeType: string; base64: string };
+export type InlineImage = { mimeType: string; base64: string };
 type FidelityKind =
   | { kind: "flat_pack" }
   | { kind: "pack_angle"; angle: string }
@@ -202,7 +202,7 @@ function parseFidelityVerdict(raw: string): FidelityVerdict | null {
   return { differences, approvedDesignMissing: missing };
 }
 
-async function toInline(
+export async function toInline(
   ref: { mimeType?: string; base64?: string; url?: string },
   signal: AbortSignal,
 ): Promise<InlineImage | null> {
@@ -217,7 +217,7 @@ async function toInline(
   return { mimeType, base64: Buffer.from(await res.arrayBuffer()).toString("base64") };
 }
 
-function firstOutputImage(
+export function firstOutputImage(
   response: ProviderExecutionResponse,
 ): { mimeType?: string; base64?: string; url?: string } | null {
   const outputs = (response.output as { outputs?: unknown }).outputs;
@@ -238,9 +238,9 @@ function firstOutputImage(
   return null;
 }
 
-type Attempt = (signal: AbortSignal) => Promise<string>;
+export type Attempt = (signal: AbortSignal) => Promise<string>;
 
-function geminiAttempt(instruction: string, images: readonly InlineImage[]): Attempt | null {
+export function geminiAttempt(instruction: string, images: readonly InlineImage[]): Attempt | null {
   const key = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)?.trim();
   if (!key || process.env.GEMINI_ENABLED === "false") return null;
   const model = process.env.CDF_FIDELITY_GEMINI_MODEL?.trim() || "gemini-2.5-flash";
@@ -279,7 +279,7 @@ function geminiAttempt(instruction: string, images: readonly InlineImage[]): Att
   };
 }
 
-function openAiAttempt(instruction: string, images: readonly InlineImage[]): Attempt | null {
+export function openAiAttempt(instruction: string, images: readonly InlineImage[]): Attempt | null {
   const key = process.env.OPENAI_API_KEY?.trim();
   if (!key || process.env.OPENAI_ENABLED === "false") return null;
   const content: Record<string, unknown>[] = [];

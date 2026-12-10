@@ -627,7 +627,14 @@ const createProjectLogs = asyncHandler(async (req: RequestUser, res) => {
       return new ApiResponse(409, null, "Already in records");
     }
     const update = await Projects.findByIdAndUpdate(projectId, {
-      $set: { status: stage, idleNotificationSent: false },
+      $set: {
+        status: stage,
+        idleNotificationSent: false,
+        // ProjectLogs dedupe means each stage is applied once — safe to stamp.
+        ...(stage === "approved" || stage === "delivered" || stage === "closed"
+          ? { approvedAt: new Date() }
+          : {}),
+      },
     });
     const create = await ProjectLogs.create({
       projectId: projectId,

@@ -22,16 +22,20 @@ const fetchMyNotifications = asyncHandler(async (req: RequestUser) => {
         filter.archived = { $ne: true };
     }
     if (category) filter.category = category;
-    const [notifications, total] = await Promise.all([
+    // Admin app passes audience=staff; the client apps never see staff rows.
+    const staffOnly = req.query.audience === "staff";
+    filter["metadata.audience"] = staffOnly ? "staff" : { $ne: "staff" };
+    const [notifications, total, unreadCount] = await Promise.all([
         Notifications.find(filter)
             .sort({ createdAt: -1 })
             .skip((page - 1) * limit)
             .limit(limit),
         Notifications.countDocuments(filter),
+        Notifications.countDocuments({ ...filter, isRead: false }),
     ]);
     return new ApiResponse(
         200,
-        { items: notifications, page, limit, total },
+        { items: notifications, page, limit, total, unreadCount },
         "Notification fetched"
     );
 });

@@ -22,6 +22,15 @@ import { Notification } from "../background/utils/notification";
 import { commonTemplate } from "../emailTemplates/unagency/commonTemplate";
 import { NOTIFICATION_CONFIG } from "../utils/constant/emailConstants";
 import { parseNotificationContent } from "../utils/notificationUtils";
+import { fireStaffEvent } from "../notifications/staff/staff-events";
+import { notifyStaff, staffRoleOf } from "../notifications/staff/staff-notification-service";
+
+const STAFF_ROLE_LABEL: Record<string, string> = {
+  superadmin: "Super Admin",
+  admin: "Admin",
+  servicing: "Client Servicing",
+  resource: "Resource",
+};
 //TESTED OK = RAHUL
 const CreateUser = asyncHandler(async (req, res) => {
   const { email, password, name, role }: IUser = req.body;
@@ -47,6 +56,13 @@ const CreateUser = asyncHandler(async (req, res) => {
   //User create in Database
   try {
     const create = await Users.create(newUser);
+    if (create.role && create.role !== "customer") {
+      fireStaffEvent("TEAM_MEMBER_ADDED", {
+        ref: {},
+        vars: { Name: name, Role: STAFF_ROLE_LABEL[create.role] ?? create.role, Team: STAFF_ROLE_LABEL[create.role] ?? "" },
+        dedupeKey: String(create._id),
+      });
+    }
     await createUserUpster({
       _id: create._id + "",
       email,
@@ -105,6 +121,7 @@ const UpdateUser = asyncHandler(async (req: RequestUser, res) => {
 //TESTED OK = RAHUL
 const UpdateInternalUser = asyncHandler(async (req: RequestUser, res) => {
   const body: Partial<IUser> = req.body;
+  const beforeInternal = body?._id ? await Users.findById(body._id).select("role name").lean() : null;
   const update = await Users.findByIdAndUpdate(
     body?._id,
     { $set: body },
@@ -112,6 +129,20 @@ const UpdateInternalUser = asyncHandler(async (req: RequestUser, res) => {
   );
   if (!update) {
     return new ApiResponse(404, null, "User not found");
+  }
+  if (beforeInternal && body.role && body.role !== beforeInternal.role) {
+    const vars = {
+      Name: update.name,
+      "Old Role": STAFF_ROLE_LABEL[beforeInternal.role] ?? beforeInternal.role,
+      "New Role": STAFF_ROLE_LABEL[update.role] ?? update.role,
+      "Old Access": STAFF_ROLE_LABEL[beforeInternal.role] ?? beforeInternal.role,
+      "New Access": STAFF_ROLE_LABEL[update.role] ?? update.role,
+    };
+    const stamp = `${update._id}:${update.role}:${Date.now()}`;
+    fireStaffEvent("TEAM_ACCESS_UPDATED", { ref: {}, vars, dedupeKey: stamp });
+    if (staffRoleOf(update.role) === "admin") {
+      void notifyStaff({ role: "admin", row: 98, userIds: [String(update._id)], vars, dedupeKey: stamp });
+    }
   }
   return new ApiResponse(200, update, "User Data updated");
 });
@@ -272,6 +303,9 @@ const FetchCustomerPlan = asyncHandler(async (req, res) => {
         name: razorpayPlan.razorpayPlanItem?.item?.name,
         planName: razorpayPlan.razorpayPlanItem?.item?.name,
         tag: razorpayPlan.tag,
+        planCode: razorpayPlan.planCode,
+        billingPeriod: razorpayPlan.billingPeriod,
+        occurance: razorpayPlan.occurance,
         currency: razorpayPlan.razorpayPlanItem?.item?.currency ?? "INR",
       } as typeof plan;
     }
@@ -311,6 +345,7 @@ const FetchResource = asyncHandler(async (req, res) => {
       $project: {
         _id: 1,
         designation: 1,
+        notes: 1,
         "userInfo.name": 1,
         "userInfo._id": 1,
         "userInfo.email": 1,
@@ -323,10 +358,23 @@ const FetchResource = asyncHandler(async (req, res) => {
 const FetchInternalTeam = asyncHandler(async (req, res) => {
   const usersList = await Users.find({
     role: { $nin: ["customer", "superadmin"] },
-  }).sort({
-    createdAt: -1,
+  })
+    .sort({
+      createdAt: -1,
+    })
+    .lean();
+  const staffRows = await Staff.find(
+    { userId: { $in: usersList.map((u) => u._id) } },
+    { userId: 1, designation: 1, notes: 1 },
+  ).lean();
+  const designationByUser = new Map(
+    staffRows.map((row: any) => [String(row.userId), row]),
+  );
+  const withDesignation = usersList.map((u: any) => {
+    const staff: any = designationByUser.get(String(u._id));
+    return { ...u, designation: staff?.designation, notes: staff?.notes };
   });
-  return new ApiResponse(200, usersList, "Internal Team fetched successfully");
+  return new ApiResponse(200, withDesignation, "Internal Team fetched successfully");
 });
 //TESTED OK = RAHUL
 const SearchUsersInChat = asyncHandler(async (req: RequestUser) => {
@@ -366,6 +414,12 @@ const DisableUser = asyncHandler(async (req, res) => {
       "There was an issue while disabling user account"
     );
   }
+  if (update.role === "customer") {
+    fireStaffEvent("ACCOUNT_PAUSED", {
+      ref: { customerUserId: String(update._id) },
+      dedupeKey: `${update._id}:${Date.now()}`,
+    });
+  }
   return new ApiResponse(200, null, "User disabled");
 });
 //TESTED OK = SOURABH
@@ -392,6 +446,12 @@ const EnableUser = asyncHandler(async (req, res) => {
       null,
       "There was an issue while enabling user account"
     );
+  }
+  if (update.role === "customer") {
+    fireStaffEvent("ACCOUNT_RESUMED", {
+      ref: { customerUserId: String(update._id) },
+      dedupeKey: `${update._id}:${Date.now()}`,
+    });
   }
   return new ApiResponse(200, null, "User Enabled");
 });
@@ -525,6 +585,13 @@ const DeleteInternalUser = asyncHandler(async (req: RequestUser, res) => {
       }
     }
   }
+
+  fireStaffEvent("TEAM_MEMBER_REMOVED", {
+    ref: {},
+    vars: { Name: user.name, Team: STAFF_ROLE_LABEL[user.role] ?? user.role },
+    actorUserId: req.user?.userId ? String(req.user.userId) : undefined,
+    dedupeKey: String(user._id),
+  });
 
   const staff = await Staff.findOne({ userId: user._id });
   if (staff) {

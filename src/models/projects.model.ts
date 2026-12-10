@@ -13,6 +13,8 @@ export interface IProject {
   startDate: Date;
   deadline: Date;
   status: string;
+  /** First time status reached approved/delivered/closed (SLA end). */
+  approvedAt?: Date;
   idleNotificationSent?: boolean;
   /** AI Create Design origin metadata */
   origin?: string;
@@ -93,9 +95,24 @@ const ProjectSchema = new Schema<IProject>(
     productFormat: { type: String },
     productCategory: { type: String },
     creativePrompt: { type: String },
+    approvedAt: { type: Date },
   },
   { collection: "projects", timestamps: true }
 );
+
+export const PROJECT_DONE_STATUSES = ["approved", "delivered", "closed"];
+
+// Stamp approvedAt the first time a project is finished (doc.save() paths).
+ProjectSchema.pre("save", function stampApprovedAt(next) {
+  if (
+    this.isModified("status") &&
+    PROJECT_DONE_STATUSES.includes(String(this.status)) &&
+    !this.approvedAt
+  ) {
+    this.approvedAt = new Date();
+  }
+  next();
+});
 
 ProjectSchema.index({ userId: 1, createdAt: -1 });
 ProjectSchema.index(

@@ -7,6 +7,7 @@ import {
   UpdateTask,
   getTaskById,
   ClientReviewTask,
+  DeleteTask,
 } from "../controllers/tasks.controller";
 import { VerifyRole } from "../middlewares/verifyUser.middleware";
 import { fileUpload } from "../middlewares/multers3.middleware";
@@ -43,5 +44,8 @@ router.get(
   VerifyRole(["servicing", "resource", "admin", "superadmin", "customer"]),
   getTaskById
 );
+
+// CS deletes a task assigned to the wrong resource
+router.delete("/:taskId", VerifyRole(["servicing", "admin", "superadmin"]), DeleteTask);
 
 export default router;

@@ -85,6 +85,31 @@ function absoluteAction(action: string): string {
   return action.startsWith("/") ? `${base}${action}` : `${base}/${action}`;
 }
 
+/** Client events that Admin-app staff also see (staff-events.ts CLIENT_EVENT_TO_STAFF). */
+function mirrorToStaff(
+  input: DispatchClientNotificationInput,
+  customerUserId: string,
+  role: string,
+  dedupeKey?: string
+): void {
+  if (role && role !== "customer") return;
+  void (async () => {
+    const { CLIENT_EVENT_TO_STAFF, emitStaffEvent } = await import("./staff/staff-events");
+    const event = CLIENT_EVENT_TO_STAFF[input.eventKey];
+    if (!event) return;
+    const entityId = input.entityId ? String(input.entityId) : undefined;
+    await emitStaffEvent(event, {
+      ref: {
+        customerUserId,
+        projectId: input.entityType === "project" ? entityId : undefined,
+        requirementId: input.entityType === "requirement" ? entityId : undefined,
+      },
+      vars: input.variables,
+      dedupeKey: dedupeKey ?? `${input.eventKey}:${entityId ?? ""}:${Date.now()}`,
+    });
+  })().catch((err) => console.warn("[staff mirror] failed", err));
+}
+
 export async function dispatchClientNotification(
   input: DispatchClientNotificationInput
 ) {
@@ -168,6 +193,8 @@ async function deliverClientNotification(
       throw err;
     }
   }
+
+  mirrorToStaff(input, String(user._id), String((user as any).role ?? ""), fullDedupeKey);
 
   if (channels.includes("push")) {
     await sendNotificationFCM({ notification, user: user as any });

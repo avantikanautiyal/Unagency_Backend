@@ -715,6 +715,15 @@ export class CollaborationOsService {
       notificationKind: input.metadata?.notificationKind,
     });
 
+    void import("../../notifications/staff/staff-chat-events").then(({ notifyStaffOfChatMessage }) =>
+      notifyStaffOfChatMessage({
+        conversation,
+        senderUserId: input.userId,
+        text: input.text,
+        messageId: doc._id.toString(),
+      })
+    );
+
     if (isClientServiceChatTurn(conversation, input)) {
       void this.activateServiceRoomOnClientMessage(conversation).catch((err) =>
         console.warn(

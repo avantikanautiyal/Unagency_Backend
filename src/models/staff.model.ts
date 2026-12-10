@@ -9,6 +9,7 @@ export interface IStaff {
   maxTaskCapacity: number;
   availability: boolean;
   designation: string;
+  notes?: string;
   status: boolean;
 }
 
@@ -24,6 +25,7 @@ const StaffSchema = new Schema<IStaff>(
     designation: {
       type: String,
     },
+    notes: { type: String, default: "" },
     status: { type: Boolean, default: true },
   },
   { collection: "staff", timestamps: true }

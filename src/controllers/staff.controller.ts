@@ -8,6 +8,8 @@ import { EmailQueue } from "../background/queue/email.queue";
 import { Notification } from "../background/utils/notification";
 import { commonTemplate } from "../emailTemplates/unagency/commonTemplate";
 import { IN_APP_NOTIFICATION_MESSAGES, NOTIFICATION_CONFIG } from "../utils/constant/emailConstants";
+import { fireStaffEvent } from "../notifications/staff/staff-events";
+import { notifyStaff, loadStaffContext, staffToUserId } from "../notifications/staff/staff-notification-service";
 const FRONTEND_URL: string = process.env.FRONTEND_URL!;
 
 // TESTED OK
@@ -53,6 +55,55 @@ const updateStaff = asyncHandler(async (req, res) => {
   }
   return new ApiResponse(200, updateStaff, "Staff Data updated successfully");
 });
+/**
+ * Admin edit of a team member's profile: name (Users) + specialization and
+ * notes (Staff). Role, email and password are intentionally not editable here.
+ */
+const updateStaffProfile = asyncHandler(async (req, res) => {
+  const userId = req.params.userId;
+  if (!mongoose.Types.ObjectId.isValid(userId)) {
+    return new ApiResponse(400, null, "Invalid user ID");
+  }
+  const user = await Users.findById(userId);
+  if (!user || !["servicing", "resource"].includes(String(user.role))) {
+    return new ApiResponse(404, null, "Team member not found");
+  }
+  const body = (req.body ?? {}) as {
+    name?: unknown;
+    designation?: unknown;
+    notes?: unknown;
+  };
+  if (typeof body.name === "string") {
+    const name = body.name.trim();
+    if (!name) return new ApiResponse(400, null, "Name is required");
+    user.name = name;
+    await user.save();
+  }
+  const staffSet: Record<string, unknown> = {};
+  if (typeof body.designation === "string") {
+    staffSet.designation =
+      body.designation.trim() || (user.role === "servicing" ? "CSM" : "Designer");
+  }
+  if (typeof body.notes === "string") staffSet.notes = body.notes.trim();
+  const staff = await Staff.findOneAndUpdate(
+    { userId: user._id },
+    {
+      $set: staffSet,
+      $setOnInsert: { experience: 0, specialization: [] },
+    },
+    { new: true, upsert: true }
+  ).lean();
+  return new ApiResponse(
+    200,
+    {
+      userId: String(user._id),
+      name: user.name,
+      designation: staff?.designation ?? "",
+      notes: staff?.notes ?? "",
+    },
+    "Profile updated successfully"
+  );
+});
 // TESTED OK
 const fetchStaff = asyncHandler(async (req, res) => {
   const staffList = await Staff.find({}).populate({
@@ -90,6 +141,9 @@ const AssignManagerToCustomer = asyncHandler(async (req, res) => {
     return new ApiResponse(400, null, "Staff ID is invalid");
   }
 
+  const previousManager = checkCustomer.relationship_manager
+    ? String(checkCustomer.relationship_manager)
+    : undefined;
   checkCustomer.relationship_manager = staffId;
   await createDistincChatRoom({
     roomName: `${(checkStaff?.userId as any)?.name}, ${checkCustomer.name}`,
@@ -127,10 +181,55 @@ const AssignManagerToCustomer = asyncHandler(async (req, res) => {
     subject: "New client assigned",
   });
 
+  void notifyClientOwnership({
+    customerUserId: String(checkCustomer._id),
+    newStaffId: String(staffId),
+    previousStaffId: previousManager,
+  });
+
   return new ApiResponse(200, null, "Manager is assigned successfully");
 });
 
+/** CS rows 1/2/3, Super Admin 31/32, Admin 60 for a client's CS owner change. */
+async function notifyClientOwnership(input: {
+  customerUserId: string;
+  newStaffId: string;
+  previousStaffId?: string;
+}): Promise<void> {
+  if (input.previousStaffId === input.newStaffId) return;
+  const [newUser, oldUser] = await Promise.all([
+    staffToUserId(input.newStaffId),
+    staffToUserId(input.previousStaffId),
+  ]);
+  const names = await Users.find({ _id: { $in: [newUser, oldUser].filter(Boolean) } }).select("name").lean();
+  const nameOf = (id?: string) => names.find((u) => String(u._id) === id)?.name ?? "";
+  const ctx = await loadStaffContext({ customerUserId: input.customerUserId });
+  const vars = {
+    ...ctx.vars,
+    "Previous CS": nameOf(oldUser),
+    "Old CS": nameOf(oldUser),
+    "Old Manager": nameOf(oldUser),
+    "New CS": nameOf(newUser),
+    "New Manager": nameOf(newUser),
+    "Your Name": nameOf(newUser),
+    "CS Name": nameOf(newUser),
+  };
+  const stamp = `${input.customerUserId}:${input.newStaffId}:${Date.now()}`;
+  if (newUser) {
+    await notifyStaff({ role: "cs", row: oldUser ? 2 : 1, userIds: [newUser], vars, ref: ctx.ref, dedupeKey: stamp });
+  }
+  if (oldUser) {
+    await notifyStaff({ role: "cs", row: 3, userIds: [oldUser], vars, ref: ctx.ref, dedupeKey: stamp });
+  }
+  fireStaffEvent(oldUser ? "CS_OWNERSHIP_CHANGED" : "CS_ASSIGNED_TO_CLIENT", {
+    ref: ctx.ref,
+    vars,
+    dedupeKey: stamp,
+  });
+}
+
 export {
+  updateStaffProfile,
   createStaff,
   fetchStaffById,
   fetchStaff,

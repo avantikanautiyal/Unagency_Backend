@@ -1,4 +1,5 @@
 import Users from "../models/users.model";
+import Projects from "../models/projects.model";
 import { RequestUser } from "../types/user";
 import { ApiResponse } from "../utils/apiResponse";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -21,6 +22,8 @@ import {
   servicingCanAccessCustomer,
 } from "../services/cs-assignment-service";
 
+import { fireStaffEvent } from "../notifications/staff/staff-events";
+
 export async function notifyAssignedCs(input: {
   requirementId: string;
   staffId: mongoose.Types.ObjectId | string;
@@ -28,6 +31,16 @@ export async function notifyAssignedCs(input: {
   description?: string;
 }) {
   const staff = await Staff.findById(input.staffId).populate("userId");
+  {
+    const csUserId = String((staff?.userId as { _id?: unknown } | null)?._id ?? "");
+    if (csUserId) {
+      fireStaffEvent("REQUEST_RECEIVED", {
+        ref: { requirementId: input.requirementId },
+        to: { cs: [csUserId] },
+        dedupeKey: `${input.requirementId}:${csUserId}`,
+      });
+    }
+  }
   const csUser = staff?.userId as
     | { _id?: { toString(): string }; name?: string; email?: string }
     | null
@@ -173,6 +186,11 @@ export const createRequirement = asyncHandler(async (req: RequestUser, res) => {
         requirementId: newRequirement._id.toString(),
         staffId: assigned.staffId,
         title: body.title,
+      });
+    } else {
+      fireStaffEvent("REQUEST_UNASSIGNED", {
+        ref: { requirementId: newRequirement._id.toString() },
+        dedupeKey: newRequirement._id.toString(),
       });
     }
   } else {
@@ -415,6 +433,23 @@ export const updateCustomerRequirement = asyncHandler(
     );
     const customer = await Users.findOne({ _id: userId });
 
+    if (update) {
+      const st = String(status).toLowerCase();
+      if (st === "cancelled" || st === "rejected") {
+        fireStaffEvent("REQUEST_CANCELLED", {
+          ref: { requirementId: reqId },
+          actorUserId: req.user?.userId ? String(req.user.userId) : undefined,
+          dedupeKey: `${reqId}:${st}:${Date.now()}`,
+        });
+      } else if (st === "raised" || st === "reopened" || st === "open") {
+        fireStaffEvent("REQUEST_REOPENED", {
+          ref: { requirementId: reqId },
+          actorUserId: req.user?.userId ? String(req.user.userId) : undefined,
+          dedupeKey: `${reqId}:${st}:${Date.now()}`,
+        });
+      }
+    }
+
     // Use dynamic logic here for approved/closed states if needed, but for now assuming this is general update or specific state
     // If status is specific, should use specific config. Assuming "REQUIRMENT_CLOSED" maps to BRIEF_APPROVED or similar if status is approved.
 
@@ -488,6 +523,13 @@ export const updateRequirementDescription = asyncHandler(
     if (!update) {
       return new ApiResponse(404, null, "Requirement not found");
     }
+
+    void notifyResourcesOfBriefEdit({
+      requirementId: reqId,
+      customerUserId: userId,
+      actorUserId: req.user?.userId ? String(req.user.userId) : undefined,
+      actorRole: req.user?.role,
+    });
 
     return new ApiResponse(200, update, "Brief updated successfully");
   }
@@ -566,7 +608,9 @@ export const openServiceRequirement = asyncHandler(
       .populate("category");
 
     if (existing) {
-      if (existing.creationMode !== creationMode) {
+      // Hybrid is sticky: opening the studio chat (which reports "human") must
+      // not turn an AI-started request into a Human Only one.
+      if (existing.creationMode !== creationMode && existing.creationMode !== "hybrid") {
         existing.creationMode = creationMode;
         await existing.save();
       }
@@ -661,3 +705,35 @@ export const openServiceRequirement = asyncHandler(
     return new ApiResponse(200, populated ?? created, "Service requirement opened");
   }
 );
+
+
+/** A CS brief edit reaches the resources working on that client's matching project. */
+async function notifyResourcesOfBriefEdit(input: {
+  requirementId: string;
+  customerUserId: string;
+  actorUserId?: string;
+  actorRole?: string;
+}): Promise<void> {
+  try {
+    const reqDoc = await Requirement.findById(input.requirementId)
+      .select("title brandId productPath")
+      .lean();
+    if (!reqDoc) return;
+    const filter: Record<string, unknown> = { userId: input.customerUserId };
+    if ((reqDoc as any).brandId) filter.brandId = (reqDoc as any).brandId;
+    if ((reqDoc as any).productPath) filter.productPath = (reqDoc as any).productPath;
+    else filter.title = reqDoc.title;
+    const project = await Projects.findOne(filter).sort({ updatedAt: -1 }).select("_id").lean();
+    if (!project) return;
+    fireStaffEvent(
+      String(input.actorRole) === "customer" ? "CLIENT_UPDATED_BRIEF" : "CS_UPDATED_BRIEF",
+      {
+        ref: { projectId: String(project._id), requirementId: input.requirementId },
+        actorUserId: input.actorUserId,
+        dedupeKey: `${input.requirementId}:brief:${Date.now()}`,
+      }
+    );
+  } catch (err) {
+    console.warn("[requirement] brief-edit staff notify failed", err);
+  }
+}

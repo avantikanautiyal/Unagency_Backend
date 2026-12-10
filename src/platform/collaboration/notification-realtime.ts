@@ -29,6 +29,7 @@ function toPayload(doc: Record<string, any>): Record<string, unknown> {
     actionText: doc.actionText,
     secondaryAction: doc.secondaryAction,
     symbol: doc.symbol,
+    metadata: doc.metadata?.audience === "staff" ? doc.metadata : undefined,
     createdAt: doc.createdAt instanceof Date ? doc.createdAt.toISOString() : doc.createdAt,
   };
 }

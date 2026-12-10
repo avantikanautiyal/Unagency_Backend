@@ -18,29 +18,13 @@ import {
   readAdminCache,
   writeAdminCache,
 } from "./admin-metrics-cache";
-import { EnterpriseOsHumanReview } from "../../infrastructure/durability/repositories/mongo-os-ledgers";
+import { countOpenEscalations as countOpenStaffEscalations } from "./admin-request-metrics";
 
 export type AdminDashboardPayload = {
   organizations: AdminOrganizationRow[];
   billing: AdminBillingSummary;
   analytics: AdminAnalyticsSummary;
 };
-
-async function countOpenEscalations(input: {
-  crossTenant: boolean;
-  organizationId?: string;
-}): Promise<number> {
-  const filter: Record<string, unknown> = { status: "PENDING" };
-  if (!input.crossTenant) {
-    if (!input.organizationId) return 0;
-    filter.organizationId = input.organizationId;
-  }
-  try {
-    return await EnterpriseOsHumanReview.countDocuments(filter);
-  } catch {
-    return 0;
-  }
-}
 
 export async function buildAdminDashboard(input: {
   roles: readonly string[];
@@ -66,7 +50,7 @@ export async function buildAdminDashboard(input: {
   const openEscalations =
     typeof input.openEscalations === "number"
       ? input.openEscalations
-      : await countOpenEscalations({
+      : await countOpenStaffEscalations({
           crossTenant: filter.crossTenant,
           organizationId: filter.organizationId,
         });

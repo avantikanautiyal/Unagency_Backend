@@ -408,9 +408,7 @@ export async function dispatchController(
     const { buildAdminAnalyticsSummary, resolveAdminMetricsFilter } = await import(
       "../services/admin-billing-analytics-service"
     );
-    const { EnterpriseOsHumanReview } = await import(
-      "../../infrastructure/durability/repositories/mongo-os-ledgers"
-    );
+    const { countOpenEscalations } = await import("../services/admin-request-metrics");
     const q = request.query ?? {};
     const filter = resolveAdminMetricsFilter({
       roles,
@@ -419,16 +417,8 @@ export async function dispatchController(
         typeof q.organizationId === "string" ? q.organizationId : undefined,
       period: typeof q.period === "string" ? q.period : undefined,
     });
-    const pendingFilter: Record<string, unknown> = { status: "PENDING" };
-    if (!filter.crossTenant) {
-      if (!filter.organizationId) {
-        return success(await buildAdminAnalyticsSummary(filter, 0));
-      }
-      pendingFilter.organizationId = filter.organizationId;
-    }
-    const openEscalations = await EnterpriseOsHumanReview.countDocuments(pendingFilter).catch(
-      () => 0
-    );
+    // Open Escalations = staff escalations (CS / Resource / Admin) not yet resolved.
+    const openEscalations = await countOpenEscalations(filter);
     const summary = await buildAdminAnalyticsSummary(filter, openEscalations);
     return success(summary);
   }

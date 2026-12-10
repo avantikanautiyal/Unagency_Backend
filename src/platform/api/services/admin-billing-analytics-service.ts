@@ -30,6 +30,14 @@ import {
   loadAdminDemoExclusions,
 } from "./admin-demo-filter";
 import {
+  type RequestBucket,
+  type RequestRow,
+  REQUEST_BUCKET_COLOR,
+  REQUEST_BUCKET_LABEL,
+  loadRequestRows,
+  slaCompliance,
+} from "./admin-request-metrics";
+import {
   type AiCostSource,
   ensureProviderBillingFresh,
   sumLedgerAiCostByMonth,
@@ -120,9 +128,15 @@ export type AdminAnalyticsSummary = {
   openEscalations: number;
   routeVolumeByPeriod: Record<string, RouteVolumePoint[]>;
   statusBreakdown: StatusBreakdownItem[];
+  /** Same as aiRequests (kept for older clients). */
   aiExecutions: number;
+  aiRequests: number;
   hybridRequests: number;
   humanRequests: number;
+  slaMet: number;
+  slaMissed: number;
+  /** CS servicing slice: human + hybrid requests only. */
+  servicing: RequestCountsSummary;
   liveInternalSpendUsd?: number | null;
   pendingSpendUsd?: number | null;
   projectedSpendUsd?: number | null;
@@ -793,14 +807,14 @@ async function loadExecutionsUncached(filter: AdminMetricsFilter, since?: Date) 
         .lean()
     : [];
   const extrasById = new Map(extrasRows.map((e) => [e.executionId, e]));
-  return filterProductionExecutions(
-    rows
-      .filter((exec) => !isDemoOrganizationId(exec.organizationId, exclusions))
-      .map((exec) => ({
-        exec,
-        extras: extrasById.get(exec.executionId) ?? null,
-      }))
-  );
+  // Every real execution counts — the old "4+ per org per minute = load test"
+  // rule dropped normal 3-route fanouts (over half of all executions).
+  return rows
+    .filter((exec) => !isDemoOrganizationId(exec.organizationId, exclusions))
+    .map((exec) => ({
+      exec,
+      extras: extrasById.get(exec.executionId) ?? null,
+    }));
 }
 
 function bucketHumanCostByMonth(
@@ -843,43 +857,6 @@ function humanCostInRange(
     else if (route === "human") total += HUMAN_TASK_COST_INR;
   }
   return total;
-}
-
-function buildLoadTestExecutionIds(
-  rows: Awaited<ReturnType<typeof loadExecutionsUncached>>
-): Set<string> {
-  const byBucket = new Map<string, string[]>();
-  for (const { exec } of rows) {
-    const createdAt = new Date(exec.createdAt);
-    if (Number.isNaN(createdAt.getTime())) continue;
-    const bucket = [
-      exec.organizationId,
-      createdAt.getUTCFullYear(),
-      createdAt.getUTCMonth(),
-      createdAt.getUTCDate(),
-      createdAt.getUTCHours(),
-      createdAt.getUTCMinutes(),
-    ].join(":");
-    const list = byBucket.get(bucket) ?? [];
-    list.push(exec.executionId);
-    byBucket.set(bucket, list);
-  }
-
-  const excluded = new Set<string>();
-  for (const ids of byBucket.values()) {
-    if (ids.length >= 4) {
-      for (const id of ids) excluded.add(id);
-    }
-  }
-  return excluded;
-}
-
-function filterProductionExecutions(
-  rows: Awaited<ReturnType<typeof loadExecutionsUncached>>
-): Awaited<ReturnType<typeof loadExecutionsUncached>> {
-  const loadTestIds = buildLoadTestExecutionIds(rows);
-  if (!loadTestIds.size) return rows;
-  return rows.filter(({ exec }) => !loadTestIds.has(exec.executionId));
 }
 
 type HumanTaskRow = {
@@ -949,110 +926,7 @@ async function loadHumanTaskCosts(
   return { humanCost, hybridCount, humanCount, tasks: billableTasks };
 }
 
-type VolumeProjectRow = {
-  creationMode?: string;
-  origin?: string;
-  executionId?: string;
-  createdAt?: Date;
-};
-
-type VolumeRequirementRow = {
-  creationMode?: string;
-  createdAt?: Date;
-};
-
-async function loadVolumeProjects(
-  filter: AdminMetricsFilter,
-  range: { start: Date; end: Date }
-): Promise<VolumeProjectRow[]> {
-  const query: Record<string, unknown> = {
-    createdAt: { $gte: range.start, $lte: range.end },
-  };
-  if (!filter.crossTenant && filter.organizationId) {
-    if (mongoose.isValidObjectId(filter.organizationId)) {
-      query.orgId = new mongoose.Types.ObjectId(filter.organizationId);
-    } else {
-      return [];
-    }
-  }
-  return Projects.find(query)
-    .select("creationMode origin executionId createdAt")
-    .lean() as Promise<VolumeProjectRow[]>;
-}
-
-async function loadVolumeRequirements(
-  filter: AdminMetricsFilter,
-  range: { start: Date; end: Date }
-): Promise<VolumeRequirementRow[]> {
-  const query: Record<string, unknown> = {
-    createdAt: { $gte: range.start, $lte: range.end },
-    awaitingClientMessage: { $ne: true },
-  };
-  if (!filter.crossTenant && filter.organizationId) {
-    const { customerUserIds } = await resolveOrgFilter(filter.organizationId);
-    if (!customerUserIds.length) return [];
-    query.userId = {
-      $in: customerUserIds.map((id) => new mongoose.Types.ObjectId(id)),
-    };
-  }
-  return Requirement.find(query)
-    .select("creationMode createdAt")
-    .lean() as Promise<VolumeRequirementRow[]>;
-}
-
 type RouteVolumeEvent = { at: Date; route: RouteBucket };
-
-function collectRouteVolumeEvents(input: {
-  executions: Awaited<ReturnType<typeof loadExecutions>>;
-  projects: VolumeProjectRow[];
-  tasks: HumanTaskRow[];
-  requirements: VolumeRequirementRow[];
-}): RouteVolumeEvent[] {
-  const seenExecutionIds = new Set<string>();
-  const events: RouteVolumeEvent[] = [];
-
-  const rememberExecution = (executionId?: string | null): boolean => {
-    const id = String(executionId ?? "").trim();
-    if (!id) return false;
-    if (seenExecutionIds.has(id)) return true;
-    seenExecutionIds.add(id);
-    return false;
-  };
-
-  for (const project of input.projects) {
-    if (rememberExecution(project.executionId)) continue;
-    const createdAt = project.createdAt ? new Date(project.createdAt) : null;
-    if (!createdAt || Number.isNaN(createdAt.getTime())) continue;
-    events.push({ at: createdAt, route: projectRoute(project) });
-  }
-
-  for (const { exec, extras } of input.executions) {
-    if (rememberExecution(exec.executionId)) continue;
-    const createdAt = exec.createdAt ? new Date(exec.createdAt) : null;
-    if (!createdAt || Number.isNaN(createdAt.getTime())) continue;
-    events.push({ at: createdAt, route: executionRoute(exec, extras) });
-  }
-
-  for (const task of input.tasks) {
-    const project =
-      task.project && typeof task.project === "object" ? task.project : null;
-    if (rememberExecution(project?.executionId)) continue;
-    const createdAt = task.createdAt ? new Date(task.createdAt) : null;
-    if (!createdAt || Number.isNaN(createdAt.getTime())) continue;
-    events.push({ at: createdAt, route: projectRoute(project) });
-  }
-
-  for (const requirement of input.requirements) {
-    const createdAt = requirement.createdAt ? new Date(requirement.createdAt) : null;
-    if (!createdAt || Number.isNaN(createdAt.getTime())) continue;
-    events.push({
-      at: createdAt,
-      route: normalizeRouteMode(requirement.creationMode ?? "human"),
-    });
-  }
-
-  return events;
-}
 
 function buildRouteVolume(
   events: RouteVolumeEvent[],
@@ -1114,7 +988,11 @@ function buildRouteVolume(
   return ["Week 1", "Week 2", "Week 3", "Week 4"].map((week, weekIndex) => {
     const bucket: RouteVolumePoint = { week, ai: 0, hybrid: 0, human: 0 };
     const start = startOfMonth.getTime() + weekIndex * 7 * dayMs;
-    const end = start + 7 * dayMs;
+    // Week 4 runs to month end so days 29–31 are counted.
+    const end =
+      weekIndex === 3
+        ? new Date(startOfMonth.getFullYear(), startOfMonth.getMonth() + 1, 1).getTime()
+        : start + 7 * dayMs;
     for (const event of events) {
       const ts = event.at.getTime();
       if (ts < start || ts >= end) continue;
@@ -1122,85 +1000,6 @@ function buildRouteVolume(
     }
     return bucket;
   });
-}
-
-function buildStatusBreakdown(
-  executions: Awaited<ReturnType<typeof loadExecutions>>,
-  tasks: HumanTaskRow[]
-): StatusBreakdownItem[] {
-  const counts = { completed: 0, inProgress: 0, pending: 0, escalated: 0, failed: 0 };
-
-  for (const { exec } of executions) {
-    const status = String(exec.status ?? "").toLowerCase();
-    // Failed/cancelled executions are terminal outcomes — not escalations.
-    if (
-      status.includes("fail") ||
-      status.includes("cancel") ||
-      status.includes("error") ||
-      status.includes("timeout") ||
-      status.includes("dead")
-    ) {
-      counts.failed += 1;
-    } else if (status.includes("escalat") || status.includes("block")) {
-      counts.escalated += 1;
-    } else if (status.includes("complete") || status.includes("succeed")) {
-      counts.completed += 1;
-    } else if (
-      status.includes("review") ||
-      status.includes("pending") ||
-      status.includes("awaiting") ||
-      status.includes("approval")
-    ) {
-      counts.pending += 1;
-    } else {
-      counts.inProgress += 1;
-    }
-  }
-
-  for (const task of tasks) {
-    const status = String(task.status ?? "").toLowerCase();
-    if (status.includes("escalat") || status.includes("block") || status.includes("hold")) {
-      counts.escalated += 1;
-    } else if (status.includes("approved") || status.includes("complete") || status.includes("done")) {
-      counts.completed += 1;
-    } else if (
-      status.includes("feedback") ||
-      status.includes("submitted") ||
-      status.includes("revision") ||
-      status.includes("review") ||
-      status.includes("pending") ||
-      status.includes("todo") ||
-      status.includes("qc")
-    ) {
-      counts.pending += 1;
-    } else {
-      counts.inProgress += 1;
-    }
-  }
-
-  return [
-    { label: "Completed", value: counts.completed, color: "#10b981" },
-    { label: "In Progress", value: counts.inProgress, color: "#ff0056" },
-    { label: "Pending Review", value: counts.pending, color: "#f59e0b" },
-    { label: "Escalated", value: counts.escalated, color: "#ef4444" },
-    { label: "Failed", value: counts.failed, color: "#64748b" },
-  ];
-}
-
-function computeSlaCompliance(executions: Awaited<ReturnType<typeof loadExecutions>>): number | undefined {
-  const SLA_MS = 24 * 60 * 60 * 1000;
-  let eligible = 0;
-  let met = 0;
-  for (const { exec } of executions) {
-    if (!exec.completedAt || !exec.createdAt) continue;
-    const start = Date.parse(exec.createdAt);
-    const end = Date.parse(exec.completedAt);
-    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
-    eligible += 1;
-    if (end - start <= SLA_MS) met += 1;
-  }
-  if (!eligible) return undefined;
-  return met / eligible;
 }
 
 function buildMonthlyTrend(
@@ -1329,82 +1128,142 @@ export async function buildAdminBillingSummary(
   });
 }
 
+/** Request counts for one slice of rows (all requests, or CS human+hybrid). */
+export type RequestCountsSummary = {
+  totalRequests: number;
+  aiRequests: number;
+  hybridRequests: number;
+  humanRequests: number;
+  statusBreakdown: StatusBreakdownItem[];
+  slaCompliance?: number;
+  slaMet: number;
+  slaMissed: number;
+  routeVolumeByPeriod: Record<string, RouteVolumePoint[]>;
+};
+
+function summarizeRequestRows(rows: RequestRow[], now: Date): RequestCountsSummary {
+  const counts: Record<RequestBucket, number> = {
+    completed: 0,
+    in_progress: 0,
+    pending_review: 0,
+    with_client: 0,
+    escalated: 0,
+  };
+  let ai = 0;
+  let hybrid = 0;
+  let human = 0;
+  const events: RouteVolumeEvent[] = [];
+  for (const row of rows) {
+    counts[row.bucket] += 1;
+    if (row.route === "ai") ai += 1;
+    else if (row.route === "hybrid") hybrid += 1;
+    else human += 1;
+    if (row.createdAt) events.push({ at: row.createdAt, route: row.route });
+  }
+  const order: RequestBucket[] = [
+    "completed",
+    "in_progress",
+    "pending_review",
+    "with_client",
+    "escalated",
+  ];
+  const sla = slaCompliance(rows, now);
+  return {
+    totalRequests: rows.length,
+    aiRequests: ai,
+    hybridRequests: hybrid,
+    humanRequests: human,
+    statusBreakdown: order.map((bucket) => ({
+      label: REQUEST_BUCKET_LABEL[bucket],
+      value: counts[bucket],
+      color: REQUEST_BUCKET_COLOR[bucket],
+    })),
+    slaCompliance: sla.rate,
+    slaMet: sla.met,
+    slaMissed: sla.missed,
+    routeVolumeByPeriod: {
+      Monthly: buildRouteVolume(events, "Monthly"),
+      Quarterly: buildRouteVolume(events, "Quarterly"),
+      "6 Months": buildRouteVolume(events, "6 Months"),
+      Yearly: buildRouteVolume(events, "Yearly"),
+    },
+  };
+}
+
+/**
+ * Dashboard request metrics. A request = a client project (AI session + studio
+ * follow-up merged into one Hybrid request) — see admin-request-metrics.ts.
+ * No `period` → all requests to date; with a period → requests created in it.
+ */
 export async function buildAdminAnalyticsSummary(
   filter: AdminMetricsFilter,
   openEscalations: number
 ): Promise<AdminAnalyticsSummary> {
   const cacheKey = adminCacheKey({
     scope: "analytics",
-    // bump when status-breakdown classification rules change
-    v: 2,
+    // bump when request/status classification rules change
+    v: 3,
     crossTenant: filter.crossTenant,
     organizationId: filter.organizationId ?? "",
-    period: filter.period ?? "mtd",
+    period: filter.period ?? "all",
     openEscalations,
   });
   const cached = readAdminCache<AdminAnalyticsSummary>(cacheKey);
   if (cached) return cached;
 
-  const yearStart = new Date(new Date().getFullYear(), 0, 1);
-  const yearEnd = new Date();
+  const now = new Date();
   const range = resolvePeriodRange(filter.period);
-  const [executions, periodExecutions, tasksResult, revenueResult, volumeProjects, volumeRequirements, ledger] =
-    await Promise.all([
-    loadExecutions(filter, yearStart),
-    loadExecutions(filter, range.start),
-    loadHumanTaskCosts(filter, { start: yearStart, end: yearEnd }),
+  const yearStart = new Date(now.getFullYear(), 0, 1);
+  const [allRows, revenueResult, ledger, executions] = await Promise.all([
+    loadRequestRows(filter),
     aggregateRevenue(filter, range),
-    loadVolumeProjects(filter, { start: yearStart, end: yearEnd }),
-    loadVolumeRequirements(filter, { start: yearStart, end: yearEnd }),
     sumLedgerAiCostUsd({
       period: filter.period,
       organizationId: filter.crossTenant ? undefined : filter.organizationId,
       start: range.start,
       end: range.end,
     }),
+    loadExecutions(filter, yearStart),
   ]);
+
+  const rows = filter.period
+    ? allRows.filter(
+        (row) => row.createdAt && row.createdAt >= range.start && row.createdAt <= range.end
+      )
+    : allRows;
+  const all = summarizeRequestRows(rows, now);
+  // Volume chart always spans its own windows (weeks / quarters / years).
+  const allVolume = summarizeRequestRows(allRows, now).routeVolumeByPeriod;
+  const servicingRows = allRows.filter((row) => row.route !== "ai");
+  const servicingInPeriod = filter.period
+    ? servicingRows.filter(
+        (row) => row.createdAt && row.createdAt >= range.start && row.createdAt <= range.end
+      )
+    : servicingRows;
+  const servicing = summarizeRequestRows(servicingInPeriod, now);
+  servicing.routeVolumeByPeriod = summarizeRequestRows(servicingRows, now).routeVolumeByPeriod;
 
   const aiCost = usdToInr(ledger.aiCostUsd);
 
-  const routeVolumeEvents = collectRouteVolumeEvents({
-    executions,
-    projects: volumeProjects,
-    tasks: tasksResult.tasks,
-    requirements: volumeRequirements,
-  });
-
-  const aiExecutions = executions.filter(
-    ({ exec, extras }) => executionRoute(exec, extras) === "ai"
-  ).length;
-  const hybridRequests = tasksResult.hybridCount;
-  const humanRequests = tasksResult.humanCount + executions.filter(
-    ({ exec, extras }) => executionRoute(exec, extras) === "human"
-  ).length;
-
-  const totalRequests = executions.length + tasksResult.tasks.length;
-  const aiAndHybrid = aiExecutions + hybridRequests;
-  const aiConversionRate = totalRequests > 0 ? aiAndHybrid / totalRequests : 0;
-
-  const routeVolumeByPeriod = {
-    Monthly: buildRouteVolume(routeVolumeEvents, "Monthly"),
-    Quarterly: buildRouteVolume(routeVolumeEvents, "Quarterly"),
-    "6 Months": buildRouteVolume(routeVolumeEvents, "6 Months"),
-    Yearly: buildRouteVolume(routeVolumeEvents, "Yearly"),
-  };
-
   return writeAdminCache(cacheKey, {
+    // Generation calls this year (one per step / route / refine) — not requests.
     executions: executions.length,
     cost: aiCost,
     revenue: revenueResult.total,
-    totalRequests,
-    aiConversionRate,
-    slaCompliance: computeSlaCompliance(executions),
+    totalRequests: all.totalRequests,
+    aiConversionRate:
+      all.totalRequests > 0 ? (all.aiRequests + all.hybridRequests) / all.totalRequests : 0,
+    slaCompliance: all.slaCompliance,
+    slaMet: all.slaMet,
+    slaMissed: all.slaMissed,
     openEscalations,
-    routeVolumeByPeriod,
-    statusBreakdown: buildStatusBreakdown(executions, tasksResult.tasks),
-    aiExecutions,
-    hybridRequests,
-    humanRequests,
+    routeVolumeByPeriod: allVolume,
+    statusBreakdown: all.statusBreakdown,
+    aiExecutions: all.aiRequests,
+    aiRequests: all.aiRequests,
+    hybridRequests: all.hybridRequests,
+    humanRequests: all.humanRequests,
+    servicing,
     liveInternalSpendUsd: Number(ledger.overview.liveInternalSpendUsd ?? 0),
     pendingSpendUsd: ledger.overview.pendingSpendUsd
       ? Number(ledger.overview.pendingSpendUsd)

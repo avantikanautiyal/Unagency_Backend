@@ -20,6 +20,15 @@ import { BRAND_ASSET_FOLDERS } from "../../../services/product-asset-service";
 import type { OrgBillingRow } from "./admin-billing-analytics-service";
 import { resolveProjectAiProvidersBatch } from "./admin-execution-providers-service";
 import {
+  type RequestProject,
+  REQUEST_BUCKET_LABEL,
+  buildRowsForProjectGroups,
+  buildRowsForProjects,
+  collabScopeKey,
+  isAiSessionProject,
+  pairStudioWithAiSessions,
+} from "./admin-request-metrics";
+import {
   isDemoCustomerUserId,
   isDemoOrgName,
   isDemoOrganizationId,
@@ -69,7 +78,10 @@ export type AdminOrganizationRow = {
   ownerName: string;
   managerName: string;
   memberSince: string;
+  /** Open requests (not completed): projects + CS briefs with no project yet. */
   activeReq: number;
+  /** activeReq without AI-only requests — what the CS views show. */
+  activeServicingReq?: number;
   membership: string;
   revenueMtd: number;
   aiCostMtd: number;
@@ -89,13 +101,22 @@ function isActiveStatus(status?: string): boolean {
   );
 }
 
-function mapPlanTag(tag?: string | null): string {
-  const value = (tag ?? "").toLowerCase();
-  if (!value) return "Unknown";
-  if (value === "gold" || value === "platinum") return "Gold";
-  if (value === "silver" || value === "premium") return "Premium";
-  if (value === "bronze" || value === "trial") return "Bronze";
-  return "Unknown";
+/** Plans are only Monthly or Yearly; no active subscription → "No plan". */
+function mapPlanBillingPeriod(
+  plan?: {
+    billingPeriod?: string | null;
+    planCode?: string | null;
+    occurance?: string | null;
+  } | null
+): string {
+  if (!plan) return "No plan";
+  const period = String(plan.billingPeriod ?? "").toLowerCase();
+  const code = String(plan.planCode ?? "").toUpperCase();
+  const occurrence = String(plan.occurance ?? "").toLowerCase();
+  if (period === "annual" || code.endsWith("_ANNUAL") || occurrence === "yearly" || occurrence === "annual") {
+    return "Yearly";
+  }
+  return "Monthly";
 }
 
 export async function buildAdminOrganizationsList(input: {
@@ -141,12 +162,14 @@ export async function buildAdminOrganizationsList(input: {
       .select("_id name email relationship_manager createdAt")
       .lean(),
     Requirement.find({ userId: { $in: ownerIds }, awaitingClientMessage: { $ne: true } })
-      .select("userId status title")
+      .select("userId status title description creationMode assignedCs brandId productPath")
       .lean(),
     Projects.find({
       $or: [{ userId: { $in: ownerIds } }, { orgId: { $in: orgIds } }],
     })
-      .select("userId orgId status")
+      .select(
+        "_id userId orgId title status origin executionId creationMode brandId productPath createdAt updatedAt approvedAt"
+      )
       .lean(),
   ]);
 
@@ -182,26 +205,37 @@ export async function buildAdminOrganizationsList(input: {
 
   const ownerById = new Map(owners.map((owner) => [String(owner._id), owner]));
 
-  const activeReqByOwner = new Map<string, number>();
-  for (const req of requirements) {
-    if (!isActiveStatus(req.status)) continue;
-    if (/^\s*live brief ·/i.test(String(req.title ?? ""))) continue;
-    const userId = String(req.userId);
-    activeReqByOwner.set(userId, (activeReqByOwner.get(userId) ?? 0) + 1);
+  // Same request definition as the org detail page: projects (AI session +
+  // studio follow-up = one request) plus CS briefs with no project yet.
+  const projectGroups = new Map<string, RequestProject[]>();
+  for (const org of liveOrgs) {
+    const organizationId = String(org._id);
+    const ownerId = String(org.owner);
+    projectGroups.set(
+      organizationId,
+      projects.filter(
+        (project) =>
+          !isDemoTitle(project.title) &&
+          (String(project.orgId ?? "") === organizationId || String(project.userId ?? "") === ownerId)
+      ) as RequestProject[]
+    );
   }
-
-  const activeProjByOwner = new Map<string, number>();
-  const activeProjByOrg = new Map<string, number>();
-  for (const project of projects) {
-    if (!isActiveStatus(project.status)) continue;
-    if (project.userId) {
-      const userId = String(project.userId);
-      activeProjByOwner.set(userId, (activeProjByOwner.get(userId) ?? 0) + 1);
-    }
-    if (project.orgId) {
-      const orgId = String(project.orgId);
-      activeProjByOrg.set(orgId, (activeProjByOrg.get(orgId) ?? 0) + 1);
-    }
+  const requestRowsByOrg = await buildRowsForProjectGroups(projectGroups);
+  const activeByOrg = new Map<string, { all: number; servicing: number }>();
+  for (const org of liveOrgs) {
+    const organizationId = String(org._id);
+    const ownerId = String(org.owner);
+    const orgProjects = projectGroups.get(organizationId) ?? [];
+    const rowsForOrg = requestRowsByOrg.get(organizationId) ?? [];
+    const activeRows = rowsForOrg.filter((row) => row.bucket !== "completed");
+    const uncovered = uncoveredServicingRequirements(
+      requirements.filter((req) => String(req.userId) === ownerId),
+      orgProjects
+    ).filter((req) => isActiveStatus(mapProjectStatusLabel(req.status)));
+    activeByOrg.set(organizationId, {
+      all: activeRows.length + uncovered.length,
+      servicing: activeRows.filter((row) => row.route !== "ai").length + uncovered.length,
+    });
   }
 
   const rows: AdminOrganizationRow[] = liveOrgs.map((org) => {
@@ -212,15 +246,12 @@ export async function buildAdminOrganizationsList(input: {
       billingByOrg.get(organizationId) ??
       [...billingByOrg.values()].find((row) => row.customerUserId === customerUserId);
 
-    const activeReq = Math.max(
-      activeReqByOwner.get(customerUserId) ?? 0,
-      activeProjByOwner.get(customerUserId) ?? 0,
-      activeProjByOrg.get(organizationId) ?? 0
-    );
+    const active = activeByOrg.get(organizationId) ?? { all: 0, servicing: 0 };
+    const activeReq = active.all;
 
     const sub = subByUserId.get(customerUserId);
     const plan = sub ? planById.get(sub.planId) : null;
-    const membership = mapPlanTag(plan?.tag);
+    const membership = mapPlanBillingPeriod(plan);
     const managerName = managerNameByOwnerId.get(customerUserId) ?? "Unassigned";
     const ownerCreatedAt = (owner as { createdAt?: Date | string } | undefined)?.createdAt;
 
@@ -235,6 +266,7 @@ export async function buildAdminOrganizationsList(input: {
       managerName,
       memberSince: ownerCreatedAt ? new Date(ownerCreatedAt).toISOString() : "",
       activeReq,
+      activeServicingReq: active.servicing,
       membership,
       revenueMtd: billingRow?.revenue ?? 0,
       aiCostMtd: billingRow?.aiCost ?? 0,
@@ -451,14 +483,37 @@ function isCsServicingRequirement(req: {
   return Boolean(req.assignedCs);
 }
 
-function collabScopeKey(
-  brandId?: unknown,
-  productPath?: string | null
-): string | null {
-  const brand = brandId ? String(brandId).trim() : "";
-  const path = String(productPath ?? "").trim();
-  if (!brand || !path || path === "unspecified") return null;
-  return `${brand}|${path}`;
+/**
+ * Human/hybrid CS briefs (non-demo) that have no matching project yet — they
+ * are requests of their own until CS creates the project.
+ */
+function uncoveredServicingRequirements<
+  R extends {
+    title?: string | null;
+    description?: string | null;
+    creationMode?: string | null;
+    assignedCs?: unknown;
+    brandId?: unknown;
+    productPath?: string | null;
+  },
+>(requirements: R[], projects: Array<{ title?: string | null; brandId?: unknown; productPath?: string | null }>): R[] {
+  const projectScopeKeys = new Set<string>();
+  const projectTitles = new Set<string>();
+  for (const project of projects) {
+    if (isDemoTitle(project.title)) continue;
+    const scope = collabScopeKey(project.brandId, project.productPath);
+    if (scope) projectScopeKeys.add(scope);
+    const title = normalizeRequestTitle(project.title);
+    if (title) projectTitles.add(title);
+  }
+  return requirements.filter((req) => {
+    if (isDemoTitle(req.title) || !isCsServicingRequirement(req)) return false;
+    const scope = collabScopeKey(req.brandId, req.productPath);
+    if (scope && projectScopeKeys.has(scope)) return false;
+    const title = normalizeRequestTitle(req.title);
+    if (title && projectTitles.has(title)) return false;
+    return true;
+  });
 }
 
 function normalizeRequestTitle(title?: string | null): string {
@@ -793,54 +848,57 @@ export async function buildAdminOrganizationDetail(input: {
   const billableProjects = projects.filter((project) => !isDemoTitle(project.title));
   const aiTools = await resolveProjectAiProvidersBatch(billableProjects);
 
-  const projectScopeKeys = new Set<string>();
-  const projectTitles = new Set<string>();
-  for (const project of billableProjects) {
-    const scope = collabScopeKey(
-      (project as { brandId?: unknown }).brandId,
-      (project as { productPath?: string | null }).productPath
-    );
-    if (scope) projectScopeKeys.add(scope);
-    const title = normalizeRequestTitle(project.title);
-    if (title) projectTitles.add(title);
-  }
+  // A studio project (created when CS assigns a designer) continues an earlier
+  // AI/hybrid session for the same brand + service. Show them as ONE request:
+  // the studio project's id, assignee and status, labelled Hybrid.
+  const { studioSourceIndex, consumedAiIndexes } = pairStudioWithAiSessions(
+    billableProjects as RequestProject[]
+  );
+  // Status per request: designer task status (studio project status is never
+  // updated), else project status; an open staff escalation → Escalated.
+  const requestRows = await buildRowsForProjects(billableProjects as RequestProject[]);
+  const requestRowByProjectId = new Map(requestRows.map((row) => [row.projectId, row]));
 
-  const projectRequests: AdminOrganizationRequestRow[] = billableProjects.map(
+  const projectRequests: AdminOrganizationRequestRow[] = billableProjects.flatMap(
     (project, index) => {
-      const aiRoute = mapProjectRoute(project);
+      if (consumedAiIndexes.has(index)) return [];
+      const sourceIndex = studioSourceIndex.get(index);
+      // AI work that was sent to the studio is Hybrid, whatever mode it began in.
+      const aiRoute = sourceIndex != null ? "Hybrid" : mapProjectRoute(project);
       const categoryTitle = project.category
         ? categoryTitleById.get(String(project.category)) ?? ""
         : "";
-      const completedAt =
-        mapProjectStatusLabel(project.status) === "Completed"
-          ? formatDisplayDate(project.updatedAt ?? project.createdAt)
-          : "—";
       const projectId = String(project._id);
-      return {
+      const requestRow = requestRowByProjectId.get(projectId);
+      const statusLabel = requestRow
+        ? REQUEST_BUCKET_LABEL[requestRow.bucket]
+        : mapProjectStatusLabel(project.status);
+      const completedAt =
+        statusLabel === "Completed"
+          ? formatDisplayDate(
+              requestRow?.completedAt ?? project.updatedAt ?? project.createdAt
+            )
+          : "—";
+      return [{
         requestId: projectId,
         rawProjectId: projectId,
         brand: resolveBrandName((project as { brandId?: unknown }).brandId),
         service: resolveServiceLabel(project.title, categoryTitle),
-        status: mapProjectStatusLabel(project.status),
+        status: statusLabel,
         priority: "Normal",
         assignedTo: designerByProject.get(projectId) ?? "Unassigned",
         createdBy: csByProject.get(projectId) ?? defaultCsName,
         dateCreated: formatDisplayDate(project.createdAt),
         completed: completedAt,
         aiRoute,
-        aiTool: aiTools[index] ?? "—",
-      };
+        aiTool:
+          (sourceIndex != null ? aiTools[sourceIndex] : aiTools[index]) ?? "—",
+      }];
     }
   );
 
   // Human/hybrid intake briefs that do not yet have a matching Project.
-  const uncoveredRequirements = servicingRequirements.filter((req) => {
-    const scope = collabScopeKey(req.brandId, req.productPath);
-    if (scope && projectScopeKeys.has(scope)) return false;
-    const title = normalizeRequestTitle(req.title);
-    if (title && projectTitles.has(title)) return false;
-    return true;
-  });
+  const uncoveredRequirements = uncoveredServicingRequirements(requirements, billableProjects);
 
   const requirementRequests: AdminOrganizationRequestRow[] = uncoveredRequirements.map(
     (req) => {
@@ -902,7 +960,7 @@ export async function buildAdminOrganizationDetail(input: {
     managerName: managerUser?.name ?? "Unassigned",
     memberSince: memberSinceSource ? new Date(memberSinceSource).toISOString() : "",
     activeReq,
-    membership: mapPlanTag(plan?.tag),
+    membership: mapPlanBillingPeriod(plan),
     revenueMtd: billingRow?.revenue ?? 0,
     aiCostMtd: billingRow?.aiCost ?? 0,
     humanCostMtd: billingRow?.humanCost ?? 0,

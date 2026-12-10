@@ -7,7 +7,11 @@ import Tasks, { ITasks } from "../models/tasks.model";
 import Staff from "../models/staff.model";
 import MediaFile from "../models/mediaFile.model";
 import Projects from "../models/projects.model";
+import { resolveEscalationsForTask } from "../models/escalations.model";
 import { notifyProjectOwner } from "../notifications/client-project-notifications";
+import { fireStaffEvent } from "../notifications/staff/staff-events";
+import { emitTaskUpdateStaffEvents } from "../notifications/staff/staff-task-events";
+import { staffToUserId } from "../notifications/staff/staff-notification-service";
 import Requirement from "../models/requestProject.model";
 import mongoose from "mongoose";
 import { Notification } from "../background/utils/notification";
@@ -180,6 +184,12 @@ const CreateTask = asyncHandler(async (req: RequestUser, res: Response) => {
     subject: NOTIFICATION_CONFIG.RESOURCE_TASK_ASSIGNED.email_subject,
   });
 
+  fireStaffEvent(String(create.priority) === "high" ? "TASK_ASSIGNED_HIGH" : "TASK_ASSIGNED", {
+    ref: { taskId: create._id.toString() },
+    actorUserId: req.user?.userId ? String(req.user.userId) : undefined,
+    dedupeKey: create._id.toString(),
+  });
+
   await notifyProjectOwner({
     projectId: project,
     events: { human: "RESOURCE_ASSIGNED", hybrid: "STUDIO_REVIEW_STARTED" },
@@ -262,7 +272,7 @@ const TaskList = asyncHandler(async (req: RequestUser, res: Response) => {
     .populate({
       path: "project",
       select:
-        "_id title userId orgId executionId origin creationMode brandId productPath resource creativePrompt",
+        "_id title userId orgId executionId origin creationMode brandId productPath resource creativePrompt createdAt",
     })
     .lean();
 
@@ -446,10 +456,25 @@ const UpdateTask = asyncHandler(async (req: RequestUser, res: Response) => {
     (await Tasks.findById(taskId).select("status").lean<{ status?: string }>())?.status ?? ""
   );
 
+  const nextStatus = String(updates.status ?? "").toLowerCase();
+  const reachesDone = nextStatus === "approved" || nextStatus === "completed";
+  // First time a task reaches approved/completed: stamp when (SLA uses it).
+  if (reachesDone && previousStatus !== "approved" && previousStatus !== "completed") {
+    updateOps.completionDate = new Date();
+  }
+
+  const before = await Tasks.findById(taskId)
+    .select("assignedTo priority deadline csFeedback")
+    .lean<{ assignedTo?: unknown; priority?: string; deadline?: Date; csFeedback?: string }>();
+
   let updatedTask = await Tasks.findByIdAndUpdate(taskId, updateOps, {
     new: true,
     runValidators: true,
   });
+
+  if (reachesDone && updatedTask) {
+    await resolveEscalationsForTask(taskId);
+  }
 
   if (newFileIds.length && updatedTask) {
     updatedTask = await Tasks.findByIdAndUpdate(
@@ -553,6 +578,17 @@ const UpdateTask = asyncHandler(async (req: RequestUser, res: Response) => {
         dedupeKey: stamp,
       });
     }
+  }
+
+  if (updatedTask) {
+    await emitTaskUpdateStaffEvents({
+      taskId: String(taskId),
+      actorUserId: req.user?.userId ? String(req.user.userId) : undefined,
+      before,
+      previousStatus,
+      nextStatus: typeof updates.status === "string" ? updates.status : undefined,
+      updates,
+    });
   }
 
   // Check for priority change
@@ -970,6 +1006,25 @@ const ClientReviewTask = asyncHandler(async (req: RequestUser) => {
 
   await task.save();
 
+  {
+    const stamp = `${taskId}:${decision}:${Date.now()}`;
+    const ref = { taskId: String(taskId) };
+    if (decision === "APPROVED") {
+      fireStaffEvent("CLIENT_APPROVED", { ref, dedupeKey: stamp });
+      fireStaffEvent("QC_SUBMITTED", { ref, dedupeKey: stamp });
+    } else {
+      fireStaffEvent("CLIENT_REQUESTED_REVISION", { ref, dedupeKey: stamp });
+      const rounds = (String(task.description ?? "").match(/Client change request:/gi) ?? []).length;
+      if (rounds >= 3) {
+        fireStaffEvent("APPROVAL_CYCLE_LONG", {
+          ref,
+          vars: { "Revision Count": rounds },
+          dedupeKey: `${taskId}:cycle:${rounds}`,
+        });
+      }
+    }
+  }
+
   await notifyProjectOwner({
     projectId: project?._id,
     events:
@@ -1083,7 +1138,30 @@ const ClientReviewTask = asyncHandler(async (req: RequestUser) => {
   return new ApiResponse(200, task, "Client review recorded");
 });
 
+/** CS removes a task assigned to the wrong resource (and closes its escalations). */
+const DeleteTask = asyncHandler(async (req: RequestUser) => {
+  const { taskId } = req.params;
+  if (!taskId || !mongoose.Types.ObjectId.isValid(taskId)) {
+    return new ApiResponse(400, null, "Invalid Task ID");
+  }
+  const task = await Tasks.findByIdAndDelete(taskId);
+  if (!task) return new ApiResponse(404, null, "Task not found");
+  if (!["approved", "completed"].includes(String(task.status))) {
+    const resourceUserId = await staffToUserId(task.assignedTo);
+    fireStaffEvent("TASK_CANCELLED", {
+      ref: { projectId: task.project ? String(task.project) : undefined },
+      vars: { "Project Name": task.title, "TASK ID": `TASK-${String(task._id).slice(-6).toUpperCase()}` },
+      to: { resource: resourceUserId ? [resourceUserId] : [] },
+      actorUserId: req.user?.userId ? String(req.user.userId) : undefined,
+      dedupeKey: String(taskId),
+    });
+  }
+  await resolveEscalationsForTask(taskId, "task_deleted");
+  return new ApiResponse(200, { _id: taskId }, "Task deleted");
+});
+
 export {
+  DeleteTask,
   CreateTask,
   TaskList,
   UpdateTask,

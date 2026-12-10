@@ -22,6 +22,7 @@ import OrganizationsRouter from "./routes/organizations.route";
 import ChatRouter from "./routes/chat.route";
 import RequirementRouter from "./routes/requirement.route";
 import TaskRouter from "./routes/tasks.route";
+import EscalationRouter from "./routes/escalations.route";
 import NotificationRouter from "./routes/notification.route"
 import planRouter from "./routes/plan.routes";
 import productAssetsRouter from "./routes/product-assets.route";
@@ -103,6 +104,7 @@ app.use("/chat", VerifyUserHandler, ChatRouter);
 app.use("/projects", VerifyUserHandler, ProjectRouter);
 app.use("/packages", VerifyUserHandler, packagesRouter);
 app.use("/tasks", VerifyUserHandler, TaskRouter);
+app.use("/escalations", VerifyUserHandler, EscalationRouter);
 app.use("/subscription", VerifyUserHandler, SubscriptionRouter);
 app.use("/plans", VerifyUserHandler, planRouter);
 app.use("/assets", VerifyUserHandler, productAssetsRouter);
@@ -381,6 +383,13 @@ app.get("/intelligence/health", (_req, res) => {
         "./notifications/client-reminder-scheduler"
       );
       startClientReminderScheduler();
+    }
+
+    if (process.env.STAFF_NOTIFICATION_SCHEDULER_ENABLED !== "false") {
+      const { startStaffThresholdScheduler } = await import(
+        "./notifications/staff/staff-threshold-scheduler"
+      );
+      startStaffThresholdScheduler();
     }
 
     // M10.18 — media processing worker (claimable Mongo jobs; not BullMQ)

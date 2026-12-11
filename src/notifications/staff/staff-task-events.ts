@@ -56,14 +56,14 @@ export async function emitTaskUpdateStaffEvents(input: {
       };
       if (oldUser) await emit("TASK_UNASSIGNED_FROM", { vars, to: { resource: [oldUser] } });
       await emit("TASK_REASSIGNED_TO", { vars });
-      if (String(before.priority) === "high") await emit("TASK_REASSIGNED_HIGH", { vars });
+      if (["high", "critical"].includes(String(before.priority))) await emit("TASK_REASSIGNED_HIGH", { vars });
     }
 
     // Priority
     if (typeof updates.priority === "string" && before && updates.priority !== before.priority) {
       const cap = (v?: string) => (v ? v[0].toUpperCase() + v.slice(1) : "");
       const vars = { "Old Priority": cap(before.priority), "New Priority": cap(updates.priority) };
-      await emit(updates.priority === "high" ? "TASK_PRIORITY_HIGH" : "TASK_PRIORITY_CHANGED", { vars });
+      await emit(updates.priority === "high" || updates.priority === "critical" ? "TASK_PRIORITY_HIGH" : "TASK_PRIORITY_CHANGED", { vars });
     }
 
     // Deadline
@@ -117,7 +117,7 @@ export async function emitTaskUpdateStaffEvents(input: {
         await emit(failedBefore ? "QC_RESUBMITTED" : "QC_SUBMITTED");
         const { default: Tasks } = await import("../../models/tasks.model");
         const task = await Tasks.findById(taskId).select("priority").lean();
-        if (String(task?.priority) === "high") await emit("QC_SUBMITTED_HIGH");
+        if (["high", "critical"].includes(String(task?.priority))) await emit("QC_SUBMITTED_HIGH");
         break;
       }
       case "client_review":
@@ -137,7 +137,7 @@ export async function emitTaskUpdateStaffEvents(input: {
         const task = await Tasks.findById(taskId).select("priority").lean();
         const rounds = await hadStaffRow(taskId, ["STAFF_RESOURCE_61", "STAFF_RESOURCE_68", "STAFF_RESOURCE_62"]);
         await emit(
-          String(task?.priority) === "high"
+          ["high", "critical"].includes(String(task?.priority))
             ? "URGENT_REVISION_REQUESTED"
             : rounds
               ? "MORE_REVISIONS_REQUESTED"

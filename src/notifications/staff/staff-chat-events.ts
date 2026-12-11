@@ -9,6 +9,7 @@
  */
 import mongoose from "mongoose";
 import Users from "../../models/users.model";
+import Tasks from "../../models/tasks.model";
 import { ConversationMember, type IConversation } from "../../platform/collaboration/models";
 import { loadStaffContext, notifyStaff, staffRoleOf } from "./staff-notification-service";
 
@@ -51,6 +52,17 @@ export async function notifyStaffOfChatMessage(input: {
       "CS Name": senderRole === "servicing" ? sender.name : ctx.vars["CS Name"],
     };
     const ref = { ...ctx.ref, conversationId: String(conversation._id) };
+    // Project chats have no task of their own: link the CTA to the project's
+    // task (open first, else latest) so "Open Chat" lands on that task's chat.
+    if (!ref.taskId && ref.projectId) {
+      const task =
+        (await Tasks.findOne({ project: ref.projectId, status: { $nin: ["approved", "completed"] } })
+          .sort({ updatedAt: -1 })
+          .select("_id")
+          .lean()) ??
+        (await Tasks.findOne({ project: ref.projectId }).sort({ updatedAt: -1 }).select("_id").lean());
+      if (task) ref.taskId = String(task._id);
+    }
     const bucket = Math.floor(Date.now() / WINDOW_MS);
     const dedupeKey = `${conversation._id}:${senderUserId}:${bucket}`;
 

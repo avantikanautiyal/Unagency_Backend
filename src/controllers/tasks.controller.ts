@@ -1,4 +1,5 @@
 import { Response } from "express";
+import { normalizeTaskPriority, priorityFromDeadline, priorityRank } from "../utils/task-priority";
 import { asyncHandler } from "../utils/asyncHandler";
 import { parseNotificationContent } from "../utils/notificationUtils";
 import { RequestUser } from "../types/user";
@@ -70,7 +71,6 @@ const CreateTask = asyncHandler(async (req: RequestUser, res: Response) => {
     !project ||
     !title ||
     !description ||
-    !priority ||
     !assignedTo ||
     !deadline
   ) {
@@ -115,8 +115,12 @@ const CreateTask = asyncHandler(async (req: RequestUser, res: Response) => {
     }
   }
 
+  // Priority follows the deadline unless the creator set one by hand.
+  const manualPriority = normalizeTaskPriority(priority);
   const create = await Tasks.create({
     ...req.body,
+    priority: manualPriority ?? priorityFromDeadline(deadline as unknown as string) ?? "medium",
+    priorityManual: Boolean(manualPriority),
     files: fileIds,
     assignedTo: staff._id,
     assignedBy: req.user?.staff?._id,
@@ -184,7 +188,7 @@ const CreateTask = asyncHandler(async (req: RequestUser, res: Response) => {
     subject: NOTIFICATION_CONFIG.RESOURCE_TASK_ASSIGNED.email_subject,
   });
 
-  fireStaffEvent(String(create.priority) === "high" ? "TASK_ASSIGNED_HIGH" : "TASK_ASSIGNED", {
+  fireStaffEvent(priorityRank(create.priority) >= priorityRank("high") ? "TASK_ASSIGNED_HIGH" : "TASK_ASSIGNED", {
     ref: { taskId: create._id.toString() },
     actorUserId: req.user?.userId ? String(req.user.userId) : undefined,
     dedupeKey: create._id.toString(),
@@ -447,6 +451,28 @@ const UpdateTask = asyncHandler(async (req: RequestUser, res: Response) => {
     }
   }
 
+  // Priority: a hand-set priority wins (and is kept until a new deadline is
+  // picked); a new deadline alone sets priority from the deadline rule.
+  delete (updates as Record<string, unknown>).priorityManual;
+  const manualPriority = normalizeTaskPriority(updates.priority);
+  if (updates.priority !== undefined && !manualPriority) {
+    return new ApiResponse(400, null, "Invalid priority");
+  }
+  if (manualPriority) {
+    updates.priority = manualPriority;
+    (updates as Record<string, unknown>).priorityManual = true;
+  } else if (updates.deadline) {
+    const fromDeadline = priorityFromDeadline(updates.deadline as unknown as string);
+    if (!fromDeadline) return new ApiResponse(400, null, "Invalid deadline");
+    updates.priority = fromDeadline;
+    (updates as Record<string, unknown>).priorityManual = false;
+  }
+  if (updates.deadline) {
+    // New date → reminders for the new date fire again.
+    updates.deadlineNotificationSent = false;
+    updates.overdueNotificationSent = false;
+  }
+
   const updateOps: Record<string, unknown> = { ...updates };
   if (newFileIds.length) {
     delete updateOps.files;
@@ -592,7 +618,7 @@ const UpdateTask = asyncHandler(async (req: RequestUser, res: Response) => {
   }
 
   // Check for priority change
-  if (updates.priority && updatedTask && updates.priority !== updatedTask.priority) {
+  if (updates.priority && updatedTask && updates.priority !== before?.priority) {
     // Notify Resource about priority change (In-App Only)
     EmailQueue.add("task priority changed", {
       action: "TASK",

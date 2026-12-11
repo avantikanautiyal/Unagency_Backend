@@ -5,7 +5,9 @@ export interface ITasks {
   project: mongoose.Types.ObjectId;
   title: string;
   description: string;
-  priority: "low" | "medium" | "high";
+  priority: "low" | "medium" | "high" | "critical";
+  /** true when CS set priority by hand; the deadline rule leaves it alone until a new deadline is set. */
+  priorityManual?: boolean;
   assignedTo: mongoose.Types.ObjectId;
   assignedBy: mongoose.Types.ObjectId | string;
   deadline: Date;
@@ -36,7 +38,8 @@ const TaskSchema = new Schema<ITasks>(
     description: { type: String, required: true },
     assignedTo: { type: Schema.Types.ObjectId, ref: "Staff", required: true },
     assignedBy: { type: Schema.Types.ObjectId, ref: "Staff", required: true },
-    priority: { type: String, default: "low", enum: ["low", "medium", "high"] },
+    priority: { type: String, default: "medium", enum: ["low", "medium", "high", "critical"] },
+    priorityManual: { type: Boolean, default: false },
     deadline: { type: Date, required: true },
     completionDate: { type: Date },
     csFeedback: { type: String, default: "" },

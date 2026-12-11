@@ -7,6 +7,7 @@ import { EmailQueue } from "../queue/email.queue";
 import { IN_APP_NOTIFICATION_MESSAGES } from "../../utils/constant/emailConstants";
 import { Notification } from "../utils/notification";
 import { commonTemplate } from "../../emailTemplates/unagency/commonTemplate";
+import { escalateTaskPrioritiesByDeadline } from "../../services/tasks/task-priority-escalation";
 
 const FRONTEND_URL: string = process.env.FRONTEND_URL || "http://localhost:3000";
 
@@ -14,6 +15,13 @@ export default async function taskDeadlineWorker(job: any) {
     try {
         const now = new Date();
         const twentyFourHoursFromNow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+
+        // 0. Raise priority as the deadline nears (never lowers; skips hand-set).
+        try {
+            await escalateTaskPrioritiesByDeadline(now);
+        } catch (err) {
+            console.error("[taskDeadline] priority escalation failed", err);
+        }
 
         // 1. Check for deadline approaching (within 24h)
         const approachingTasks = await Tasks.find({
